@@ -1,7 +1,7 @@
 """
 AI-based checker for open-ended EGE answers (tasks 17-25).
-Uses Google Gemini API (free tier, no credit card needed).
-Get your free API key at: https://aistudio.google.com/app/apikey
+Uses Groq API (free, no credit card, works in Russia).
+Get your free API key at: https://console.groq.com
 """
 
 import re
@@ -18,12 +18,12 @@ async def check_open_answer(
     api_key: str
 ) -> dict:
     if not api_key:
-        return _no_key_response(ideal_answer, criteria)
+        return _fallback(ideal_answer, criteria, max_score, "Не задан GROQ_API_KEY")
 
     prompt = f"""Ты — опытный эксперт ЕГЭ по обществознанию.
 Проверь ответ ученика на задание из части 2 ЕГЭ. Оцени строго по критериям.
-Отвечай ТОЛЬКО в формате JSON без markdown и лишних слов:
-{{"score": <число от 0 до {max_score}>, "comment": "<комментарий на русском>"}}
+Отвечай ТОЛЬКО валидным JSON без markdown, без пояснений, без лишних слов:
+{{"score": <число от 0 до {max_score}>, "comment": "<подробный комментарий на русском>"}}
 
 ЗАДАНИЕ:
 {question}
@@ -35,75 +35,57 @@ async def check_open_answer(
 {criteria}
 
 ОТВЕТ УЧЕНИКА:
-{user_answer}
+{user_answer}"""
 
-Только JSON:"""
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.1,
+                    "max_tokens": 600,
+                }
+            )
 
-    # Try Gemini first, fall back to showing ideal answer
-    for model in ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-pro"]:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={api_key}"
-        )
-        payload = {
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600}
+        data = resp.json()
+        raw = data["choices"][0]["message"]["content"].strip()
+        raw = re.sub(r"```(?:json)?", "", raw).strip("` \n")
+
+        match = re.search(r'\{.*\}', raw, re.DOTALL)
+        if not match:
+            return _fallback(ideal_answer, criteria, max_score, "Не удалось разобрать ответ ИИ")
+
+        parsed = json.loads(match.group())
+        score = max(0, min(int(parsed.get("score", 0)), max_score))
+        comment = parsed.get("comment", "")
+
+        emoji = "✅" if score == max_score else ("⚠️" if score > 0 else "❌")
+        return {
+            "score": score,
+            "feedback": (
+                f"{emoji} *Оценка ИИ-эксперта:* {score}/{max_score} балл(а/ов)\n\n"
+                f"💬 *Комментарий:*\n{comment}\n\n"
+                f"📋 *Эталонный ответ:*\n_{ideal_answer}_"
+            )
         }
-        try:
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.post(url, json=payload)
-            data = resp.json()
 
-            # Debug: log full response if unexpected
-            if "candidates" not in data:
-                error_msg = data.get("error", {}).get("message", str(data))
-                continue  # try next model
-
-            raw = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-            raw = re.sub(r"```(?:json)?", "", raw).strip("` \n")
-
-            match = re.search(r'\{.*\}', raw, re.DOTALL)
-            if not match:
-                continue
-
-            parsed = json.loads(match.group())
-            score = max(0, min(int(parsed.get("score", 0)), max_score))
-            comment = parsed.get("comment", "")
-
-            emoji = "✅" if score == max_score else ("⚠️" if score > 0 else "❌")
-            return {
-                "score": score,
-                "feedback": (
-                    f"{emoji} *Оценка ИИ-эксперта:* {score}/{max_score} балл(а/ов)\n\n"
-                    f"💬 *Комментарий:*\n{comment}\n\n"
-                    f"📋 *Эталонный ответ:*\n_{ideal_answer}_"
-                )
-            }
-        except Exception:
-            continue
-
-    # All models failed — show ideal answer without AI score
-    return _no_ai_response(ideal_answer, criteria, max_score)
+    except Exception as e:
+        return _fallback(ideal_answer, criteria, max_score, str(e))
 
 
-def _no_key_response(ideal_answer, criteria):
+def _fallback(ideal_answer, criteria, max_score, reason=""):
     return {
         "score": 0,
         "feedback": (
-            "⚠️ *ИИ-проверка недоступна* (не задан GEMINI_API_KEY).\n\n"
+            f"⚠️ *ИИ-проверка недоступна.* Сравни ответ с эталонным самостоятельно.\n\n"
             f"📋 *Эталонный ответ:*\n{ideal_answer}\n\n"
-            f"📊 *Критерии:*\n{criteria}"
-        )
-    }
-
-
-def _no_ai_response(ideal_answer, criteria, max_score):
-    return {
-        "score": 0,
-        "feedback": (
-            "⚠️ *ИИ-проверка временно недоступна.* Сравни свой ответ с эталонным самостоятельно.\n\n"
-            f"📋 *Эталонный ответ:*\n{ideal_answer}\n\n"
-            f"📊 *Критерии оценивания:*\n{criteria}\n\n"
+            f"📊 *Критерии:*\n{criteria}\n\n"
             f"📝 *Поставь себе балл от 0 до {max_score} самостоятельно.*"
         )
     }
